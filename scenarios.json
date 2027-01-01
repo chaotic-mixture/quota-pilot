@@ -1,0 +1,61 @@
+{
+  "config": {
+    "account": "synthetic", "windows": {"codex": [10080]},
+    "floor": 10, "margin": 2, "pending": {}, "effort": "medium",
+    "risk": {"codex:10080": {"rounding": 0.5, "stop": 0.5, "drift": [1, 2, 3]}},
+    "forecast": {"announcement": 100300},
+    "jobs": [
+      {"id": "build", "thread": "one", "approved": true, "origin": "manual",
+       "state": "queued", "priority": 95, "cost": {"codex:10080": 8},
+       "acceptance": "One build log", "stop": "End of first build attempt"},
+      {"id": "review", "thread": "two", "approved": true, "origin": "manual",
+       "state": "queued", "priority": 45, "cost": {"codex:10080": 3},
+       "acceptance": "One review note", "stop": "Stop before changing the patch"},
+      {"id": "notes", "thread": "three", "approved": true, "origin": "manual",
+       "state": "queued", "priority": 20, "cost": {"codex:10080": 2},
+       "acceptance": "One summary", "stop": "End of the first page"}
+    ]
+  },
+  "initial": 20, "actual": {"build": 11, "review": 3, "notes": 2},
+  "interval": 300,
+  "scenarios": {
+    "on_time": [
+      {"at": 100000, "allowed": true, "label": "announced", "resets_at": {"codex:10080": 100300}},
+      {"at": 100060, "allowed": true, "label": "another client", "external": 3},
+      {"at": 100120, "allowed": true, "label": "manual stop", "manual_stop": "notes"},
+      {"at": 100180, "allowed": true, "label": "stale sample", "age": 75},
+      {"at": 100240, "allowed": true, "label": "waiting"},
+      {"at": 100300, "label": "reset confirmed", "reset": 100, "allowed": true},
+      {"at": 100360, "allowed": true, "label": "fresh sample"},
+      {"at": 100600, "allowed": true, "label": "normal poll"},
+      {"at": 100660, "allowed": true, "label": "later poll"},
+      {"at": 100900, "allowed": true, "label": "restart", "restart": true}
+    ],
+    "early": [
+      {"at": 100000, "allowed": true, "label": "announced", "resets_at": {"codex:10080": 100300}},
+      {"at": 100060, "allowed": true, "label": "another client", "external": 3},
+      {"at": 100120, "label": "early display refresh", "reset": 100, "allowed": null},
+      {"at": 100180, "label": "confirmed", "allowed": true},
+      {"at": 100240, "allowed": true, "label": "fresh sample"},
+      {"at": 100300, "label": "announcement alone", "allowed": true},
+      {"at": 100360, "allowed": true, "label": "manual stop", "manual_stop": "notes"},
+      {"at": 100600, "allowed": true, "label": "normal poll"},
+      {"at": 100660, "allowed": true, "label": "later poll"},
+      {"at": 100900, "allowed": true, "label": "restart", "restart": true}
+    ],
+    "delayed": [
+      {"at": 100000, "allowed": true, "label": "announced", "resets_at": {"codex:10080": 100300}},
+      {"at": 100060, "allowed": true, "label": "another client", "external": 3},
+      {"at": 100120, "allowed": true, "label": "manual stop", "manual_stop": "notes"},
+      {"at": 100180, "allowed": true, "label": "waiting"},
+      {"at": 100240, "allowed": true, "label": "waiting"},
+      {"at": 100300, "allowed": true, "label": "ETA missed"},
+      {"at": 100360, "label": "still unavailable", "allowed": false},
+      {"at": 100600, "label": "reset confirmed", "reset": 100, "allowed": true, "unsettled": true},
+      {"at": 100660, "allowed": true, "label": "restart before receipt", "restart": true},
+      {"at": 100720, "allowed": true, "label": "operator reconciles", "settle": true},
+      {"at": 100960, "allowed": true, "label": "post-settlement sample"},
+      {"at": 101260, "allowed": true, "label": "duplicate check"}
+    ]
+  }
+}

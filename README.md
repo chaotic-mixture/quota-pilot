@@ -1,105 +1,184 @@
 # QuotaPilot
 
-Local-first admission planning for coding-agent queues. **v0.1.0 · shadow mode.**
-[中文使用说明](README.zh-CN.md)
+Local-first admission planning for coding agents. **0.2 · shadow mode.**
+[中文使用说明](README.zh-CN.md) · [Design history](docs/design-discussion.zh-CN.md) · [Validation notes](docs/validation.zh-CN.md)
 
-A forecast can change when you check. It cannot change what you can spend.
-This prototype proposes the next approved segment; it never starts a model turn,
-interrupts a desktop session, purchases credits or claims a banked reset.
-It is **not** a spending cap. No vendor affiliation.
+QuotaPilot proposes one approved, bounded segment at a time. It never starts a
+model turn, interrupts or resumes a desktop task, buys credits or installs a
+background service. Running work and other clients can still consume quota.
+A proposal provides no spending guarantee. No vendor affiliation.
 
-### Try the offline replay
+## Try it offline
 
-Python 3.11+, standard library only. Run from the project directory:
+Python 3.11+ and the standard library only. Run from the project directory.
 
     python pilot.py demo
+    python pilot.py demo --file examples/resume.json --trace
+    python pilot.py compare
     python -m unittest -v
 
-At 12% remaining with a 5-point floor and 2-point margin, the 8-point
-job cannot fit. The approved 3-point review can. At reset the example
-first reports a full display with unknown permission: HOLD. Only the
-subsequent confirmed reading allows another proposal. Each floor
-(0/5/10/15) gets its own virtual balance and identical external events.
-The toy simulator models a single weekly window. Overrun is in simulated
-percentage points, not dollars, tokens, or verified savings.
+- [Basic replay](demo.json) starts with 12 points left. At a 5-point floor
+  with a 2-point margin, an 8-point build must wait. Backfill lets an approved
+  3-point review go first. Each floor (0/5/10/15) gets its own meter.
+- [Two windows and a simulated pause](examples/resume.json) shows why one
+  refreshed window is insufficient. A verified continuation takes precedence,
+  a restart requires reconciliation and a settled ID cannot run again.
+- [Policy comparison](scenarios.json) runs on-time, early and delayed resets
+  against fixed, dynamic and dynamic-with-forecast policies. Each keeps a
+  10-point floor and independently tests both backfill settings. Add
+  `--trace` for per-event evidence.
 
-### Optional local inspection
+## Observe a local account
 
-With a trusted, logged-in Codex executable on PATH:
+Use a trusted, logged-in Codex executable on PATH. Windows uses the native
+`codex.exe`. Redirection overwrites existing files. Initialize a new queue only
+once. Keep local files private.
+
+    python pilot.py inspect --summary
+    python pilot.py inspect > snapshot.local.json
+    python pilot.py init --snapshot snapshot.local.json > queue.local.json
+    python pilot.py identify --snapshot snapshot.local.json
+
+Inspection starts a separate local [app-server](https://learn.chatgpt.com/docs/app-server)
+over stdio. It requests indexed, non-archived, current-account interactive
+history (up to 10 pages of 50) and account limits. Service calls can use the
+network and thread responses may contain private text in memory. Output omits
+messages, titles, paths, balances of purchased credits and raw identifiers.
+Project aliases use the server's project ID when present and the working
+directory otherwise. Truncated unsalted SHA-256 aliases remain linkable.
+The optional `identify` command prompts locally for a known raw thread ID
+and prints its matching aliases and status.
+
+All generated projects are disabled and the queue starts empty. Check the
+account and bucket aliases, enable selected projects and trim their `threads`
+lists. A missing list permits only explicitly approved jobs matching that
+project in the current observation. Add segments to `config.jobs`. Replace
+the aliases and provide conservative costs for every window.
+
+```json
+{
+  "id": "review-01", "project": "PROJECT_ALIAS", "thread": "THREAD_ALIAS",
+  "approved": true, "origin": "manual", "state": "queued",
+  "acceptance": "Produce one review note", "stop": "Stop before modifying the patch",
+  "cost": {"codex:10080": 3}
+}
+```
+
+- The job overrides `projects[].overrides[THREAD_ALIAS]`, which overrides
+  project defaults for priority (0–100) and effort. Higher priority wins,
+  then input order. Effort is metadata. Use a new ID for each new segment.
+- Set `approved` to false, disable the project or set the thread override's
+  `enabled` to false to withdraw eligibility. A job in `manual_stop` blocks
+  all work in its thread. Existing reservations still need reconciliation.
+- Tab is manual import only. Use `origin: "tab"`, both `approved: true` and
+  `tab_approved: true`, and a future `expires_at` in Unix seconds. Withdraw
+  the approval if the suggestion changes. There is no Tab scraper.
+- For scoped queues an ordinary candidate needs a unique, matching idle thread.
+  Active, resting, unknown, error and notLoaded states do not qualify.
+  A separate app-server may see only notLoaded even while the desktop is busy.
+  Truncated results or duplicate thread aliases block planning.
+- To observe one in-flight segment set its state to `running`. Require an
+  active thread and a matching task alias if supplied. Put committed amounts
+  in pending and only the next increment in cost. No new segment is proposed.
+  The checkpoint advice is `stop_at_checkpoint` when a window cannot fit that
+  increment, otherwise `observe`. Unverifiable activity produces HOLD.
+- Setting `pilot_paused` alone gives no priority. Only the simulator can
+  record verified quota pauses. Continuations need a preceding checkpoint
+  stop recommendation for that task and window, a controller receipt,
+  matching account, project, thread, task, checkpoint, original active state,
+  window and fresh evidence of the same pause. Revocation invalidates the proof.
+  The live adapter declares observation only.
+
+## Make and reconcile a shadow decision
+
+Use one local SQLite file per account across all processes. Refresh the snapshot
+before planning. The watcher obtains fresh reads itself.
 
     python pilot.py inspect > snapshot.local.json
+    python pilot.py plan --file queue.local.json --snapshot snapshot.local.json --db pilot.db
+    python watch.py queue.local.json --db pilot.db --once
+    python pilot.py history --db pilot.db --limit 10
 
-Use UTF-8 output (PowerShell 7+ or cmd). This runs a separate local
-[app-server](https://learn.chatgpt.com/docs/app-server) over stdio, asks for up to
-500 non-archived thread records and reads account limits. The CLI may access
-its own services. No inference RPC is sent. Thread list responses can contain
-private text in process memory. Output omits messages, names, credits, paths
-and raw account/thread IDs. Aliases are truncated unsalted hashes, **not**
-anonymous. Never publish snapshots, config or ledgers. The client may list
-only a subset of desktop activity. Live desktop compatibility is unverified.
+Remove `--once` for foreground observation. The default interval is 300 seconds,
+minimum 60. Ctrl+C stops it. The watcher rereads the queue, skips server reads
+when no work is authorized and prints only changes. With `--db`, plan and watch
+check prior reservations and log decisions without reserving. Without it they
+are stateless previews and cannot exclude settled or outstanding work.
 
-Copy demo.json to queue.local.json. Edit its config: set account to the
-snapshot alias, specify every applicable bucket and window duration in
-minutes, replace demo jobs with your own approved segments and use a separate
-database per account. An alias is not a credential. A missing account or
-[nullable included permission](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/typescript/v2/GetAccountRateLimitsResponse.ts)
-means observe only. Never edit a snapshot to force admission.
+| Result | What to inspect |
+|---|---|
+| PROPOSE | One segment ID, reason, per-window estimate in reserve and available headroom after it. Check the acceptance and stop fields in the queue. |
+| WAIT | Check budget shortfalls or the checkpoint advice for the tracked running segment. |
+| HOLD | Missing, stale or contradictory evidence. Fix the source and obtain a new read. Treat process errors as HOLD. |
+| IDLE | No eligible work. Check exclusions and project scope. |
+| RECONCILE | An outstanding reservation blocks new proposals, including after restart. Verify the outcome before settlement. |
 
-    python pilot.py plan --file queue.local.json --snapshot snapshot.local.json
+To simulate a reservation, run the first command below, then review history.
+Only `reserved: true` confirms a new reservation. After manual reconciliation,
+replace the sample ID with the actual segment ID in the last command.
+
     python pilot.py reserve --file queue.local.json --snapshot snapshot.local.json --db pilot.db
-    python pilot.py settle --db pilot.db --segment YOUR_CONFIRMED_SEGMENT_ID
+    python pilot.py history --db pilot.db
+    python pilot.py settle --db pilot.db --segment review-01
 
-- Plan is stateless. Reserve records a shadow decision only; use one local
-  SQLite file across processes. An unresolved reservation returns RECONCILE
-  even after restart. Settle only after reconciliation; it retires the segment
-  permanently. Obtain another snapshot after settlement. Do not reuse IDs.
-- Higher priority wins; input order breaks ties. Turn off backfill to wait
-  for the top job. Effort is metadata, not a model setting change. Only queued
-  or pilot_paused and explicitly approved jobs qualify. Tab is manual import
-  with extra approval, not UI scraping. Mark user stops manual_stop.
-- Costs, margin and pending are percentage points per window, not tokens.
-  Set cost conservatively. Optional job field isolated maps each window key
-  to up to 50 recent attributable costs for the same model, effort and work
-  type. Use the larger of the configured cost and nearest-rank p95. Do not
-  learn from mixed-client drops. Margin covers rounding, latency and drift;
-  pending covers other unreflected commitments. A floor of zero still keeps
-  the margin. Missing windows, expired ETA, stale (>60 s), future readings
-  and unknown eligibility never authorize work. A local timestamp measures
-  read age, not backend settlement freshness.
-- Decisions: PROPOSE, WAIT (insufficient room), HOLD (missing evidence),
-  IDLE (no eligible work), RECONCILE (outstanding reservation). Treat any
-  process failure as HOLD. Inputs are trusted local configuration.
+Settlement retires that ID permanently. Obtain an observation strictly newer
+than settlement. Never retry by deleting the ledger. Audit records contain
+local IDs and decisions, so protect them like queue files.
 
-### Next integration gates
+**Upgrading from 0.1.** Back up the database. Recheck project aliases, add
+acceptance and stop conditions, and date imported Tab suggestions. A nonempty
+legacy database lacks an account binding. After verifying its owner once, run
+`python pilot.py bind --file queue.local.json --db pilot.db`. It preserves all
+reservations and retired IDs. New ledgers bind on the first valid decision.
 
-1. Verify CLI version, window mapping, thread visibility and active account
-   on Windows, including lock, sleep/wake and offline recovery.
-2. Add observed settlement receipts,
-   and authenticated job ownership. Do not infer a pause from cancellation.
-3. Only then consider an opt-in worker adapter with an idempotency key,
-   manual-stop precedence and recovery tests. Keep Tab suggestions inert
-   until provenance and scope can be checked. A provider-side budget limit
-   is needed for a hard guarantee. Keep other agents behind the same gate.
+## Budget and timing rules
 
-The optional [skill](skills/quota-pilot/SKILL.md) describes checkpoint behavior
-inside an already authorized turn. It is not a daemon and its text can cost
-context tokens. Scheduling itself needs no LLM.
+For each bucket and duration, subtract the floor, unreflected commitments,
+margin and optional flexible hold from remaining percentage points. Every
+window must fit. Never pool short and weekly balances or include purchased
+credits. A matching account, exact buckets and durations, a 0–60 second old
+snapshot, future reset times, no reported limit veto and explicit
+[ordinaryUsageAllowed](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/typescript/v2/GetAccountRateLimitsResponse.ts)
+equal to true are required. A full meter cannot substitute for permission.
+Local read age does not guarantee backend settlement freshness.
 
-### Project-aware shadow watch
+- Set `floor` to 0, 5, 10 or 15. `margin` is at least 1. Each `pending`
+  window value is an unreflected amount or an object such as
+  `{"points":2,"reflected":true}` to avoid counting posted usage twice.
+  `backfill: true` permits smaller eligible segments when the first cannot fit.
+- Each cost is the larger of its configured estimate and the nearest-rank P95
+  of up to 50 recent isolated observations. Supply job-specific arrays in
+  `isolated` keyed by window, then optionally shared `config.samples` with
+  matching `model`, effective `effort`, `work_type`, a `cost` map and
+  `isolated: true`. Keep samples oldest first. Never attribute a mixed-client
+  drop to one job. P95 is an estimate.
+- Optional `risk[WINDOW]` raises the minimum margin to at least `rounding`
+  plus `stop` plus P95 of recent `drift` samples. Optional `flex[WINDOW]`
+  reserves `hold` extra points, releasing only `release` within
+  `within_seconds` of the observed window's reset time. The hard floor remains.
+- Optional `forecast` only shortens polling to 60 seconds. An `announcement`
+  timestamp within the next regular interval or a conditional frequency at
+  least `threshold` (default 0.5) triggers faster polling. Use `last_reset`
+  and completed comparable `intervals` in seconds. Among intervals strictly
+  longer than elapsed time, count those ending within `horizon` (default
+  86400 seconds). An empty risk set gives no signal. No prediction can release
+  flexible holds or authorize work.
 
-Run the following with a **local** config (not demo credentials):
+## Replay input and measurements
 
-    python watch.py queue.local.json --once
-    python watch.py queue.local.json --interval 300
+Use `--file` with a case containing `config`, `initial`, `actual` grouped by
+segment and chronological `events`. For multiple windows use a map per amount.
+Each event is a sample opportunity with Unix time `at` and explicit `allowed`.
+An absent or unknown permission blocks admission. Only `reset` expires points.
+`external` debits other usage. `resets_at` updates ETAs. `age`, `truncated`,
+`manual_stop`, `observed_drift`, `threads`, `pause`, `unsettled`, `restart`,
+`settle` and `lost_checkpoint` model operational events. Compare accepts a
+`scenarios` map instead of one event list and polls only at available samples
+when due. Demo polls every event. Actual cost is revealed after selection.
 
-Add a projects array under config, e.g.
-`[{"project":"PROJECT_ALIAS","enabled":true,"priority":70,"effort":"medium"}]`.
-Each job must specify matching project and thread aliases from inspect.
-Remove priority or effort on a job to inherit the project value. This watcher
-only considers idle or notLoaded summaries (not proof of safe resumption).
-It reads the file again each cycle, starts no turns, writes no reservations
-and prints only changed proposals. It has no dispatch authority; plan and
-reserve are separate offline tools that do not check live thread status.
-Run Ctrl+C to stop. The CLI may make account API calls. No background
-installation or auto-start. The demo lacks enabled projects, so watch on
-demo.json intentionally returns IDLE without opening Codex.
+Report breaches and overrun points per window, separating external crossings.
+Only reconciled segments with intact checkpoints count as completed. High
+priority defaults to 80 and the denominator is the initially authorized
+high-priority queue. These synthetic points are neither currency nor verified
+savings. The optional [checkpoint skill](skills/quota-pilot/SKILL.md) can help
+inside an authorized turn. Scheduling itself needs no LLM.

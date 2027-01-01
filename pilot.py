@@ -1,184 +1,114 @@
-"""QuotaPilot: read-only planning and durable, single-flight shadow leases."""
+"""QuotaPilot 0.2: local shadow decisions, reconciliation and offline comparison."""
 import argparse
+import getpass
 import json
-import math
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
+from codex_read import alias, inspect_account
+from ledger import bind_legacy, connect, evaluate_inputs, history, lease, settle
+from local_io import load, summarize, template
+from scheduler import bound, headroom, number, plan
+from simulation import compare, replay
 
-def number(x, low=0, high=100):
-    if type(x) not in (int, float) or not math.isfinite(x) or not low <= x <= high:
-        raise ValueError("invalid numeric input")
-    return x
-
-
-def bound(job, window):
-    """Nearest-rank p95 from trusted, isolated observations only."""
-    base = number(job["cost"][window], 0.001)
-    history = [number(v, 0.001) for v in job.get("isolated", {}).get(window, [])[-50:]]
-    if not history:
-        return base
-    rank = math.ceil(.95 * len(history))
-    return max(base, sorted(history)[rank - 1])
+# Retain the original public Python entry points as well as the CLI.
+__all__ = ["bound", "headroom", "lease", "number", "plan", "replay", "settle"]
 
 
-def headroom(cfg, snap, now):
-    if not cfg.get("account") or snap.get("accountId") != cfg["account"]:
-        raise ValueError("account mismatch")
-    if snap.get("ordinaryUsageAllowed") is not True:
-        raise ValueError("included usage unavailable")
-    number(now - number(snap["observed"], 1, 1e11), 0, 60)
-    if type(cfg["floor"]) is not int or cfg["floor"] not in (0, 5, 10, 15):
-        raise ValueError("invalid floor")
-    if not cfg["windows"]:
-        raise ValueError("no windows configured")
-    free = {}
-    for bucket, durations in cfg["windows"].items():
-        data = snap["rateLimitsByLimitId"][bucket]
-        if data.get("limitId") != bucket or data.get("rateLimitReachedType") is not None:
-            raise ValueError("bucket mismatch or limit reached")
-        seen = set()
-        for field in ("primary", "secondary"):
-            w = data[field]
-            if w is None:
-                continue
-            mins = w["windowDurationMins"]
-            if type(mins) is not int or mins <= 0 or mins in seen:
-                raise ValueError("ambiguous window")
-            seen.add(mins)
-            if number(w["resetsAt"], 1, 1e11) <= now:
-                raise ValueError("refresh after reset time")
-            k = f"{bucket}:{mins}"
-            free[k] = (100 - number(w["usedPercent"]) - cfg["floor"]
-                       - number(cfg["margin"], 1) - number(cfg["pending"].get(k, 0)))
-        if not seen or sorted(seen) != sorted(durations):
-            raise ValueError("window set changed")
-    return free
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__)
+    commands = p.add_subparsers(dest="command", required=True)
+    for name, default in (("demo", "demo.json"), ("compare", "scenarios.json")):
+        cmd = commands.add_parser(name, help="replay synthetic events" if name == "demo"
+                                  else "compare three policies with and without backfill")
+        cmd.add_argument("--file", type=Path, default=Path(__file__).with_name(default))
+        cmd.add_argument("--trace", action="store_true", help="include per-event decision details")
+    inspect = commands.add_parser("inspect", help="read-only Codex observation")
+    inspect.add_argument("--summary", action="store_true", help="omit aliases and usage totals")
+    for name, help_text in (
+        ("init", "print a disabled queue template from an observation"),
+        ("identify", "look up a known thread ID locally without printing the raw ID"),
+    ):
+        cmd = commands.add_parser(name, help=help_text)
+        cmd.add_argument("--snapshot", required=True, type=Path)
+    for name, help_text in (
+        ("plan", "explain one decision, optionally consulting the ledger"),
+        ("reserve", "atomically record one shadow reservation"),
+        ("settle", "retire a manually reconciled segment"),
+        ("history", "show recent ledger decisions, newest first"),
+        ("bind", "confirm the account for an existing 0.1 ledger"),
+    ):
+        cmd = commands.add_parser(name, help=help_text)
+        cmd.add_argument("--db", type=Path, required=name != "plan")
+        if name in ("plan", "reserve", "bind"):
+            cmd.add_argument("--file", type=Path, required=True, help="local queue JSON")
+        if name in ("plan", "reserve"):
+            cmd.add_argument("--snapshot", required=True, type=Path)
+        elif name == "settle":
+            cmd.add_argument("--segment", required=True)
+        elif name == "history":
+            cmd.add_argument("--limit", type=int, default=20)
+    return p.parse_args()
 
 
-def plan(cfg, snap, now, finished=()):
-    try:
-        free = headroom(cfg, snap, now)
-        jobs = cfg["jobs"]
-        ids = [j["id"] for j in jobs]
-        if len(set(ids)) != len(ids) or not all(type(i) is str and i.strip() for i in ids):
-            raise ValueError("invalid segment ids")
-        skipped = []
-        for j in sorted(jobs, key=lambda x: -number(x["priority"])):
-            if j["id"] in finished or j.get("approved") is not True:
-                continue
-            if j.get("state") not in ("queued", "pilot_paused"):
-                continue
-            if j.get("origin") not in ("manual", "tab"):
-                continue
-            if j["origin"] == "tab" and j.get("tab_approved") is not True:
-                continue
-            costs = {k: bound(j, k) for k in free}
-            if all(costs[k] <= free[k] for k in free):
-                return dict(decision="PROPOSE", segment=j["id"], thread=j["thread"],
-                            effort=j.get("effort", cfg["effort"]), reserve=costs,
-                            free=free, skipped=skipped)
-            skipped.append(j["id"])
-            if cfg.get("backfill") is not True:
-                break
-        return dict(decision="WAIT" if skipped else "IDLE", free=free, skipped=skipped)
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
-        return dict(decision="HOLD", reason=str(exc))
+def run(args):
+    cmd = args.command
+    if cmd == "inspect":
+        snap = inspect_account()
+        return summarize(snap) if args.summary else snap
+    if cmd == "init":
+        return template(load(args.snapshot))
+    if cmd == "identify":
+        snap = load(args.snapshot)
+        target = alias(getpass.getpass("Local Codex thread ID: ").strip())
+        matches = [row for row in snap["threads"] if target and row.get("thread") == target]
+        if len(matches) != 1:
+            raise ValueError("thread missing or ambiguous")
+        return {key: matches[0][key] for key in ("thread", "project", "status")}
+    if cmd in ("demo", "compare"):
+        case = load(args.file)
+        if cmd == "demo":
+            return replay(case, trace=args.trace)
+        if "scenarios" in case:
+            return {name: compare(dict(case, events=events), trace=args.trace)
+                    for name, events in case["scenarios"].items()}
+        return compare(case, trace=args.trace)
+    if cmd in ("settle", "history", "bind"):
+        if not args.db.is_file():
+            raise ValueError("existing ledger required")
+        with closing(connect(args.db)) as db:
+            if cmd == "history":
+                return history(db, args.limit)
+            if cmd == "bind":
+                bind_legacy(db, load(args.file)["config"]["account"], time.time())
+                return {"decision": "BOUND"}
+            settle(db, args.segment, time.time())
+            return {"settled": args.segment}
+    def inputs():
+        return load(args.file)["config"], load(args.snapshot)
 
-
-def lease(db, cfg, snap, now):
-    """Serialize across processes; never retry an unknown delivery automatically."""
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE IF NOT EXISTS leases(id TEXT PRIMARY KEY, status TEXT, stamp REAL)")
-        rows = db.execute("SELECT * FROM leases").fetchall()
-        if any(status != "done" for _, status, _ in rows):
-            return dict(decision="RECONCILE")
-        if rows and snap.get("observed", 0) <= max(r[2] for r in rows):
-            return dict(decision="HOLD", reason="need post-settlement sample")
-        result = plan(cfg, snap, now, {r[0] for r in rows})
-        if result["decision"] == "PROPOSE":
-            db.execute("INSERT INTO leases VALUES (?, 'reserved', ?)", (result["segment"], now))
-        return result
-
-
-def settle(db, segment, now):
-    with db:
-        cur = db.execute("UPDATE leases SET status='done', stamp=? WHERE id=? "
-                         "AND status='reserved' AND stamp<=?", (now, segment, now))
-        if cur.rowcount != 1:
-            raise ValueError("no matching outstanding reservation")
-
-
-def replay(case):
-    """Each policy sees its own simulated meter and the same external events."""
-    outputs = []
-    for floor in (0, 5, 10, 15):
-        cfg = dict(case["config"], floor=floor)
-        done, trace = set(), []
-        balance = case["initial"]
-        spill = expired = 0
-        for i, event in enumerate(case["events"]):
-            now = 100000 + i
-            if "reset" in event:
-                expired += balance
-                balance = number(event["reset"])
-            balance = max(0, balance - number(event.get("external", 0)))
-            snap = {"accountId": cfg["account"], "observed": now,
-                    "ordinaryUsageAllowed": event.get("allowed", balance > 0),
-                    "rateLimitsByLimitId": {"codex": {"limitId": "codex", "secondary": None,
-                    "primary": {"usedPercent": 100-balance, "resetsAt": now+500,
-                                "windowDurationMins": 10080}}}}
-            result = plan(cfg, snap, now, done)
-            key = result.get("segment")
-            if key:
-                cost = number(case["actual"][key])
-                spill += max(0, cost-balance)
-                balance = max(0, balance-cost)
-                done.add(key)
-            trace.append([event.get("label", i), result["decision"], key, balance])
-        outputs.append(dict(floor=floor, trace=trace, completed=len(done),
-                            expired_points=expired, overrun_points=spill))
-    return outputs
+    if args.db is None:
+        cfg, snap = inputs()
+        return dict(ledger="unchecked", **plan(cfg, snap, time.time()))
+    with closing(connect(args.db)) as db:
+        return evaluate_inputs(db, inputs, time.time, source=cmd)
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=["demo", "plan", "reserve", "settle", "inspect"])
-    p.add_argument("--file", type=Path, default=Path(__file__).with_name("demo.json"))
-    p.add_argument("--snapshot", type=Path)
-    p.add_argument("--db", type=Path)
-    p.add_argument("--segment")
-    args = p.parse_args()
-    if args.command == "inspect":
-        from codex_read import inspect_account
-        out = inspect_account()
-    elif args.command == "demo":
-        out = replay(json.loads(args.file.read_text(encoding="utf8")))
-    else:
-        if args.command != "plan" and not args.db:
-            p.error("explicit --db required")
-        if args.command == "settle":
-            if not args.segment or not args.db.exists():
-                p.error("existing --db and --segment required")
-            from contextlib import closing
-            with closing(sqlite3.connect(args.db)) as db:
-                settle(db, args.segment, time.time())
-            out = {"settled": args.segment}
-        else:
-            if not args.snapshot:
-                p.error("--snapshot required")
-            cfg = json.loads(args.file.read_text(encoding="utf8"))["config"]
-            snap = json.loads(args.snapshot.read_text(encoding="utf8"))
-            if args.command == "plan":
-                out = plan(cfg, snap, time.time())
-            else:
-                from contextlib import closing
-                with closing(sqlite3.connect(args.db)) as db:
-                    out = lease(db, cfg, snap, time.time())
-    print(json.dumps(out, indent=2))
+    args = arguments()
+    try:
+        out = run(args)
+        print(json.dumps(out, indent=2, allow_nan=False))
+    except (OSError, EOFError, RuntimeError, sqlite3.Error, ValueError, KeyError, TypeError,
+            AttributeError, OverflowError, IndexError) as exc:
+        # Never print raw RPC replies, file contents, paths or credentials on errors.
+        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        print(json.dumps(dict(decision="HOLD", reason=reason)))
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -3,12 +3,21 @@
     "account":"example", "floor":5, "margin":2, "pending":{},
     "windows":{"codex":[10080]}, "effort":"medium", "backfill":true,
     "jobs":[
-      {"id":"compile-1","thread":"project-a","approved":true,"origin":"manual","state":"queued","priority":90,"effort":"high","cost":{"codex:10080":8}},
-      {"id":"review-1","thread":"project-b","approved":true,"origin":"tab","tab_approved":true,"state":"queued","priority":50,"cost":{"codex:10080":3}},
-      {"id":"paused","thread":"project-c","approved":true,"origin":"manual","state":"manual_stop","priority":100,"cost":{"codex:10080":1}}
+      {"id":"compile-1","thread":"project-a","approved":true,"origin":"manual","state":"queued","priority":90,"effort":"high","cost":{"codex:10080":8},
+       "acceptance":"Record one build result","stop":"Stop after the first build, including on failure"},
+      {"id":"review-1","thread":"project-b","approved":true,"origin":"tab","tab_approved":true,"expires_at":101000,"state":"queued","priority":50,"cost":{"codex:10080":3},
+       "acceptance":"List findings for one patch","stop":"Stop after reviewing this patch without editing"},
+      {"id":"paused","thread":"project-c","approved":true,"origin":"manual","state":"manual_stop","priority":100,"cost":{"codex:10080":1},
+       "acceptance":"Summarize one test run","stop":"Stop at the summary"}
     ]
   },
   "initial":12,
   "actual":{"compile-1":9,"review-1":3},
-  "events":[{"label":"forecast only"},{"label":"other client","external":1},{"label":"display up, permission unknown","reset":100,"allowed":null},{"label":"confirmed"},{"label":"duplicate check"}]
+  "events":[
+    {"label":"forecast only","allowed":true},
+    {"label":"other client","external":1,"allowed":true},
+    {"label":"display up, permission unknown","reset":100,"allowed":null},
+    {"label":"confirmed","allowed":true},
+    {"label":"duplicate check","allowed":true}
+  ]
 }

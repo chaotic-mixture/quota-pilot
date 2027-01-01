@@ -1,0 +1,49 @@
+{
+  "config": {
+    "account": "synthetic",
+    "windows": {"codex": [300, 10080]},
+    "floor": 10, "margin": 2, "pending": {}, "backfill": true, "effort": "medium",
+    "projects": [
+      {"project": "repo", "enabled": true, "priority": 90, "threads": ["a", "b"],
+       "overrides": {"b": {"priority": 20, "effort": "low"}}}
+    ],
+    "jobs": [
+      {"id": "fresh", "project": "repo", "thread": "a", "approved": true,
+       "origin": "manual", "state": "queued", "cost": {"codex:300": 6, "codex:10080": 4},
+       "acceptance": "Capture one test result", "stop": "Stop after one test run"},
+      {"id": "continued", "project": "repo", "thread": "b", "task": "t2", "approved": true,
+       "origin": "manual", "state": "running", "cost": {"codex:300": 4, "codex:10080": 2},
+       "acceptance": "Collect one remaining measurement", "stop": "End at checkpoint two"}
+    ]
+  },
+  "threads": [
+    {"project": "repo", "thread": "a", "status": "idle"},
+    {"project": "repo", "thread": "b", "status": "active", "task": "t2"}
+  ],
+  "initial": {"codex:300": 25, "codex:10080": 2},
+  "actual": {
+    "fresh": {"codex:300": 5, "codex:10080": 4},
+    "continued": {"codex:300": 3, "codex:10080": 2}
+  },
+  "events": [
+    {"at": 90, "label": "insufficient week budget for next checkpoint", "allowed": true},
+    {"at": 100, "label": "simulated pause receipt", "allowed": false,
+     "threads": [
+       {"project": "repo", "thread": "a", "status": "idle"},
+       {"project": "repo", "thread": "b", "status": "paused", "task": "t2", "pause_receipt": "ack2"}
+     ],
+     "pause": {"ok": true, "controller": "quota_pilot", "account": "synthetic",
+               "segment": "continued", "project": "repo", "thread": "b", "task": "t2",
+               "prior_state": "active", "reason": "quota", "window": "codex:10080",
+               "checkpoint": "checkpoint-1", "receipt": "ack2", "paused_at": 99}},
+    {"at": 200, "label": "short window only", "restart": true, "allowed": true,
+     "reset": {"codex:300": 100}},
+    {"at": 300, "label": "week refreshed without permission", "allowed": null,
+     "reset": {"codex:10080": 100}},
+    {"at": 400, "label": "verified resume first", "allowed": true, "unsettled": true},
+    {"at": 500, "label": "restart with unknown outcome", "allowed": true, "restart": true},
+    {"at": 600, "label": "settlement needs a newer sample", "allowed": true, "settle": true},
+    {"at": 700, "label": "new work", "allowed": true},
+    {"at": 800, "label": "all retired", "allowed": true}
+  ]
+}
